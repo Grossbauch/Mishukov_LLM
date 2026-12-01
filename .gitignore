@@ -4,3 +4,7 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 *.db
+notebooks/*
+.vscode/*
+.grader-runs/
+agent/check_env.log
