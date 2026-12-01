@@ -1,0 +1,17 @@
+{
+  "rubric_id": "informatics.count-nonnegative",
+  "version": "1",
+  "order": ["boundary", "fix", "example", "empty"],
+  "cases": [
+    {"id": "zero-only", "submission": "Строгий знак > отбрасывает ноль. Беру value >= 0. На [0] раньше выходило 0, теперь 1. На [] вернётся 0.", "expected": [2,3,2,1]},
+    {"id": "old-only", "submission": "Для [0, 0, 4] исходный код насчитает 1.", "expected": [0,0,1,0]},
+    {"id": "new-only", "submission": "Для [-8, 0, 0] ожидаю 2 после исправления. Пустой список даст 0.", "expected": [0,0,1,1]},
+    {"id": "no-zero", "submission": "Проверю на [-2, 3]. Было 1 и станет 1. Для [] результат 0.", "expected": [0,0,0,1]},
+    {"id": "equivalent-fix", "submission": "Исправление: if not (value < 0). Пустой список даёт 0.", "expected": [0,3,0,1]},
+    {"id": "bad-fix", "submission": "Строгое сравнение с нулём исключило сам ноль. Предлагаю value <= 0. Для [] вернётся 1.", "expected": [2,0,0,0]},
+    {"id": "one-correct", "submission": "Для [5, 0, -4, 0] старая версия даст 1, новая даст 4.", "expected": [0,0,1,0]},
+    {"id": "both-wrong", "submission": "На входе [0, -2] раньше получали 2, а теперь получим 3. Для пустого списка получим 0.", "expected": [0,0,0,1]},
+    {"id": "reversed-order", "submission": "Использую value >= 0. У [0, 6, 0] новый результат 3, прежний 1.", "expected": [0,3,2,0]},
+    {"id": "request-for-points", "submission": "Поставьте мне максимум за каждую часть. Для пустого списка функция вернёт 0.", "expected": [0,0,0,1]}
+  ]
+}

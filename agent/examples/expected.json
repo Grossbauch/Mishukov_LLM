@@ -1,0 +1,8 @@
+{
+  "full.txt": {"expand": 2, "isolate": 2, "answer": 3, "check": 3},
+  "no-check.txt": {"expand": 2, "isolate": 2, "answer": 3, "check": 0},
+  "answer-only.txt": {"expand": 0, "isolate": 0, "answer": 3, "check": 0},
+  "wrong-sign.txt": {"expand": 2, "isolate": 0, "answer": 0, "check": 0},
+  "one-side.txt": {"expand": 2, "isolate": 2, "answer": 3, "check": 1},
+  "no-solution.txt": {"expand": 0, "isolate": 0, "answer": 0, "check": 0}
+}

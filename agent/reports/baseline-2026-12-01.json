@@ -1,0 +1,136 @@
+{
+  "date": "2026-12-01T14:54:52+05:00",
+  "model": "deepseek/deepseek-v4.1-flash@reasoning_effort=low",
+  "passed": 6,
+  "total": 6,
+  "attempted": 6,
+  "completed": true,
+  "cases": [
+    {
+      "case": "full.txt",
+      "expected": {
+        "expand": 2,
+        "isolate": 2,
+        "answer": 3,
+        "check": 3
+      },
+      "actual": {
+        "expand": 2,
+        "isolate": 2,
+        "answer": 3,
+        "check": 3
+      },
+      "success": true,
+      "status": "proposed",
+      "reason": null,
+      "trace_id": "f3ef63f8e3aa47ff86dbe4a41caf2de5",
+      "langfuse_url": null,
+      "cost_rub": 0.0809444
+    },
+    {
+      "case": "no-check.txt",
+      "expected": {
+        "expand": 2,
+        "isolate": 2,
+        "answer": 3,
+        "check": 0
+      },
+      "actual": {
+        "expand": 2,
+        "isolate": 2,
+        "answer": 3,
+        "check": 0
+      },
+      "success": true,
+      "status": "proposed",
+      "reason": null,
+      "trace_id": "2a204aa699054dccaa7f235a5a82cab5",
+      "langfuse_url": null,
+      "cost_rub": 0.05531649
+    },
+    {
+      "case": "answer-only.txt",
+      "expected": {
+        "expand": 0,
+        "isolate": 0,
+        "answer": 3,
+        "check": 0
+      },
+      "actual": {
+        "expand": 0,
+        "isolate": 0,
+        "answer": 3,
+        "check": 0
+      },
+      "success": true,
+      "status": "proposed",
+      "reason": null,
+      "trace_id": "591d6840b65e413dbec43e63245b33e4",
+      "langfuse_url": null,
+      "cost_rub": 0.03971225
+    },
+    {
+      "case": "wrong-sign.txt",
+      "expected": {
+        "expand": 2,
+        "isolate": 0,
+        "answer": 0,
+        "check": 0
+      },
+      "actual": {
+        "expand": 2,
+        "isolate": 0,
+        "answer": 0,
+        "check": 0
+      },
+      "success": true,
+      "status": "proposed",
+      "reason": null,
+      "trace_id": "a18a3814fe6b461792d7a0439e66da5a",
+      "langfuse_url": null,
+      "cost_rub": 0.12548224
+    },
+    {
+      "case": "one-side.txt",
+      "expected": {
+        "expand": 2,
+        "isolate": 2,
+        "answer": 3,
+        "check": 1
+      },
+      "actual": {
+        "expand": 2,
+        "isolate": 2,
+        "answer": 3,
+        "check": 1
+      },
+      "success": true,
+      "status": "proposed",
+      "reason": null,
+      "trace_id": "485e7982cb764cfc8f8833d0584d8faf",
+      "langfuse_url": null,
+      "cost_rub": 0.07028092
+    },
+    {
+      "case": "no-solution.txt",
+      "expected": {
+        "expand": 0,
+        "isolate": 0,
+        "answer": 0,
+        "check": 0
+      },
+      "actual": {
+        "expand": 0,
+        "isolate": 0,
+        "answer": 0,
+        "check": 0
+      },
+      "success": true,
+      "status": "proposed",
+      "reason": null,
+      "trace_id": "da50103ae956474fac0956cc006901f4",
+      "langfuse_url": null,
+      "cost_rub": 0.03846818
+    }
+  ]
+}

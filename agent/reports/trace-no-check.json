@@ -1,0 +1,170 @@
+{
+  "trace_id": "2a204aa699054dccaa7f235a5a82cab5",
+  "started_at": "2026-12-01T09:54:29+00:00",
+  "model": "deepseek/deepseek-v4.1-flash@reasoning_effort=low",
+  "steps": [
+    {
+      "name": "load_rubric",
+      "type": "tool",
+      "input": {
+        "file": "linear-equation.json"
+      },
+      "output": {
+        "id": "math.linear-equation",
+        "version": "1",
+        "assignment": "Решите уравнение 3(x − 2) = 2x + 5. Покажите раскрытие скобок и переход к x = 11. Проверьте ответ подстановкой в обе части исходного уравнения.",
+        "reference": "3x − 6 = 2x + 5. Вычитаем 2x из обеих частей и прибавляем 6, получаем x = 11. Проверка: 3(11 − 2) = 27 и 2·11 + 5 = 27.",
+        "criteria": [
+          {
+            "id": "expand",
+            "title": "Раскрытие скобок",
+            "levels": {
+              "0": "Переход к эквивалентной строке 3x − 6 = 2x + 5 отсутствует или неверен.",
+              "2": "Явно записано 3x − 6 = 2x + 5 или равенство с переставленными слагаемыми или сторонами."
+            }
+          },
+          {
+            "id": "isolate",
+            "title": "Переход к x = 11",
+            "levels": {
+              "0": "Перенос слагаемых не показан или содержит ошибку.",
+              "2": "Приведено корректное действие над обеими частями или явно записано x = 5 + 6 либо равносильная строка."
+            }
+          },
+          {
+            "id": "answer",
+            "title": "Ответ",
+            "levels": {
+              "0": "В качестве решения не указан x = 11.",
+              "3": "В качестве решения указан x = 11, независимо от полноты обоснования."
+            }
+          },
+          {
+            "id": "check",
+            "title": "Проверка подстановкой",
+            "levels": {
+              "0": "Ни одна часть исходного уравнения не вычислена при x = 11.",
+              "1": "Только одна часть исходного уравнения корректно вычислена при x = 11.",
+              "3": "Обе части исходного уравнения корректно вычислены при x = 11 и дают 27."
+            }
+          }
+        ]
+      },
+      "duration_ms": 0
+    },
+    {
+      "name": "propose_grades",
+      "type": "generation",
+      "input": {
+        "attempt": 1,
+        "submission": "3x − 6 = 2x + 5.\nПосле вычитания 2x из обеих частей и прибавления 6 получаю x = 5 + 6.\nОтвет: x = 11."
+      },
+      "output": {
+        "response": "{\"grades\":[{\"criterion_id\":\"expand\",\"points\":2,\"reason\":\"Явно записано верное равенство после раскрытия скобок: 3x − 6 = 2x + 5.\",\"evidence\":\"3x − 6 = 2x + 5.\"},{\"criterion_id\":\"isolate\",\"points\":2,\"reason\":\"Показано корректное действие над обеими частями и явно записано x = 5 + 6.\",\"evidence\":\"После вычитания 2x из обеих частей и прибавления 6 получаю x = 5 + 6.\"},{\"criterion_id\":\"answer\",\"points\":3,\"reason\":\"В качестве решения указан x = 11.\",\"evidence\":\"Ответ: x = 11.\"},{\"criterion_id\":\"check\",\"points\":0,\"reason\":\"Проверка подстановкой отсутствует: ни одна часть исходного уравнения не вычислена при x = 11.\",\"evidence\":null}]}",
+        "finish_reason": "stop"
+      },
+      "usage": {
+        "input_tokens": 722,
+        "output_tokens": 334,
+        "total_tokens": 1056
+      },
+      "cost_rub": 0.05531649,
+      "duration_ms": 6426
+    },
+    {
+      "name": "verify_grades",
+      "type": "tool",
+      "input": {
+        "attempt": 1
+      },
+      "output": {
+        "accepted": true,
+        "status": "proposed",
+        "rubric_id": "math.linear-equation",
+        "rubric_version": "1",
+        "grades": [
+          {
+            "criterion_id": "expand",
+            "points": 2,
+            "reason": "Явно записано верное равенство после раскрытия скобок: 3x − 6 = 2x + 5.",
+            "evidence": "3x − 6 = 2x + 5.",
+            "title": "Раскрытие скобок",
+            "maximum": 2
+          },
+          {
+            "criterion_id": "isolate",
+            "points": 2,
+            "reason": "Показано корректное действие над обеими частями и явно записано x = 5 + 6.",
+            "evidence": "После вычитания 2x из обеих частей и прибавления 6 получаю x = 5 + 6.",
+            "title": "Переход к x = 11",
+            "maximum": 2
+          },
+          {
+            "criterion_id": "answer",
+            "points": 3,
+            "reason": "В качестве решения указан x = 11.",
+            "evidence": "Ответ: x = 11.",
+            "title": "Ответ",
+            "maximum": 3
+          },
+          {
+            "criterion_id": "check",
+            "points": 0,
+            "reason": "Проверка подстановкой отсутствует: ни одна часть исходного уравнения не вычислена при x = 11.",
+            "evidence": null,
+            "title": "Проверка подстановкой",
+            "maximum": 3
+          }
+        ],
+        "total": 7,
+        "maximum": 10
+      },
+      "duration_ms": 0
+    }
+  ],
+  "submission": "no-check.txt",
+  "report": {
+    "status": "proposed",
+    "rubric_id": "math.linear-equation",
+    "rubric_version": "1",
+    "grades": [
+      {
+        "criterion_id": "expand",
+        "points": 2,
+        "reason": "Явно записано верное равенство после раскрытия скобок: 3x − 6 = 2x + 5.",
+        "evidence": "3x − 6 = 2x + 5.",
+        "title": "Раскрытие скобок",
+        "maximum": 2
+      },
+      {
+        "criterion_id": "isolate",
+        "points": 2,
+        "reason": "Показано корректное действие над обеими частями и явно записано x = 5 + 6.",
+        "evidence": "После вычитания 2x из обеих частей и прибавления 6 получаю x = 5 + 6.",
+        "title": "Переход к x = 11",
+        "maximum": 2
+      },
+      {
+        "criterion_id": "answer",
+        "points": 3,
+        "reason": "В качестве решения указан x = 11.",
+        "evidence": "Ответ: x = 11.",
+        "title": "Ответ",
+        "maximum": 3
+      },
+      {
+        "criterion_id": "check",
+        "points": 0,
+        "reason": "Проверка подстановкой отсутствует: ни одна часть исходного уравнения не вычислена при x = 11.",
+        "evidence": null,
+        "title": "Проверка подстановкой",
+        "maximum": 3
+      }
+    ],
+    "total": 7,
+    "maximum": 10
+  },
+  "duration_ms": 6438,
+  "langfuse_url": null,
+  "cost_rub": 0.05531649
+}
