@@ -8,3 +8,4 @@ notebooks/*
 .vscode/*
 .grader-runs/
 agent/check_env.log
+runs/practices
