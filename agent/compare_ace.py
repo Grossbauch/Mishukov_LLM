@@ -12,6 +12,7 @@ from grader import Rubric
 from grading_trace import GradingTrace, open_langfuse
 from playbook import Playbook
 from run_grader import DEFAULT_PLAYBOOK, DEFAULT_TRACE_DIR, EXAMPLES, create_model, grade_submission
+from usage_report import describe, totals, usage_record
 
 
 def read_cases(path, rubric):
@@ -25,7 +26,7 @@ def read_cases(path, rubric):
     for case in cases:
         labels = case["expected"]
         if not case["submission"].strip() or len(labels) != len(keys) or any(
-            type(n) is not int or n not in c.levels for n, c in zip(labels, rubric.criteria)
+            type(n) not in (int, float) or n not in c.levels for n, c in zip(labels, rubric.criteria)
         ):
             raise ValueError(f"Некорректная разметка: {case['id']}")
     return cases
@@ -39,6 +40,7 @@ def compare(model, name, rubric, cases, rules, repeats, trace_dir, langfuse=None
                "rubric": rubric.model_dump(mode="json"), "rules": rules, "repeats": repeats,
                "planned_pairs": len(cases) * repeats, "pairs": pairs}
     modes = ("baseline", "ace")
+    usage = {mode: [] for mode in modes}
     stop = False
     for repeat in range(repeats):
         for index, case in enumerate(cases):
@@ -46,12 +48,15 @@ def compare(model, name, rubric, cases, rules, repeats, trace_dir, langfuse=None
             pairs.append(pair)
             order = modes if (repeat + index) % 2 == 0 else tuple(reversed(modes))
             for mode in order:
-                trace = GradingTrace(trace_dir, name, langfuse)
+                trace = GradingTrace(trace_dir, name, langfuse, mode=f"comparison-{mode}")
                 report = grade_submission(case["submission"], case["id"], rubric, model, trace,
                                           (lambda _: rules) if mode == "ace" else None)
+                usage[mode].append(usage_record(trace.data))
                 actual = [g["points"] for g in report.get("grades", [])]
+                success = report["status"] == "proposed" and actual == case["expected"]
+                trace.score_match(success)
                 pair[mode] = {"actual": actual, "status": report["status"], "reason": report.get("reason"),
-                              "success": report["status"] == "proposed" and actual == case["expected"],
+                              "success": success, "langfuse_url": trace.langfuse_url,
                               "cost_rub": trace.cost_rub, "trace_id": trace.id}
                 print(f"{case['id']} #{repeat+1} {mode}: {report['status']} {actual}", flush=True)
                 if report.get("http_status") == 503:
@@ -68,6 +73,7 @@ def compare(model, name, rubric, cases, rules, repeats, trace_dir, langfuse=None
     summary["passed_on_complete_pairs"] = passed
     summary["errors"] = {m: sum(m in p and p[m]["status"] == "error" for p in pairs) for m in modes}
     summary["cost_rub"] = {}
+    summary["usage"] = {mode: totals(records) for mode, records in usage.items()}
     for m in modes:
         costs = [p[m]["cost_rub"] for p in pairs if m in p]
         summary["cost_rub"][m] = round(sum(costs), 8) if costs and None not in costs else None
@@ -104,6 +110,8 @@ def main():
             result = compare(model, name, rubric, cases, rules, args.repeats, args.trace_dir, client)
             path = args.trace_dir / f"ace-comparison-{uuid4().hex}.json"
             path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+            for mode, stats in result["usage"].items():
+                print(f"{mode} — {describe(stats)}")
             print(f"Полных пар: {result['complete_pairs']}/{result['planned_pairs']}. "
                   f"Совпадения: {result['passed_on_complete_pairs']}. Отчёт: {path}")
             if result["delta_pp"] is not None:

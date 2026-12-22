@@ -1,27 +1,38 @@
 import json
 import os
+import sys
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, sleep
 from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from history import save_trace
+from usage_report import save_usage, token_counts
+
 
 def generate(model, trace, name, system, payload, trace_input=None):
     with trace.step(name, "generation", trace_input or payload) as event:
+        trace.record_usage()
         answer = model.invoke([SystemMessage(system), HumanMessage(json.dumps(payload, ensure_ascii=False))])
+        raw_usage = answer.response_metadata.get("token_usage") or {}
+        event["usage"] = {k: v for k, v in (answer.usage_metadata or raw_usage).items() if type(v) is int}
+        cost = raw_usage.get("cost_rub")
+        if type(cost) in (int, float) and isfinite(cost) and cost >= 0:
+            event["cost_rub"] = cost
+        trace.record_usage()
         text = answer.text.strip()
         if text.startswith(("```json\n", "```\n")) and text.endswith("\n```"):
             text = text.split("\n", 1)[1].rsplit("\n", 1)[0]
         event["output"] = {"response": text, "finish_reason": answer.response_metadata.get("finish_reason")}
-        event["usage"] = {k: v for k, v in (answer.usage_metadata or {}).items() if type(v) is int}
-        cost = (answer.response_metadata.get("token_usage") or {}).get("cost_rub")
-        if type(cost) in (int, float) and isfinite(cost) and cost >= 0:
-            event["cost_rub"] = cost
         return text
+
+
+def langfuse_url():
+    return os.getenv("LANGFUSE_BASE_URL") or os.getenv("LANGFUSE_HOST") or "http://127.0.0.1:3000"
 
 
 def open_langfuse():
@@ -34,12 +45,44 @@ def open_langfuse():
 
     from langfuse import Langfuse
 
-    base_url = os.getenv("LANGFUSE_BASE_URL") or os.getenv("LANGFUSE_HOST") or None
-    return Langfuse(public_key=public_key, secret_key=secret_key, base_url=base_url, timeout=5)
+    return Langfuse(public_key=public_key, secret_key=secret_key, base_url=langfuse_url(), timeout=5)
+
+
+def check_langfuse():
+    from langfuse.api.core.api_error import ApiError
+
+    try:
+        client = open_langfuse()
+        if client is None:
+            print("Укажи LANGFUSE_PUBLIC_KEY и LANGFUSE_SECRET_KEY проекта Langfuse.", file=sys.stderr)
+            return 1
+        if not client.auth_check():
+            print("Langfuse отклонил ключи проекта.", file=sys.stderr)
+            return 1
+        with client.start_as_current_observation(name="grader-connection-check", as_type="span") as span:
+            span.update(output={"status": "ok", "model_calls": 0})
+            trace_id = span.trace_id
+        client.flush()
+        for attempt in range(10):
+            try:
+                saved = client.api.trace.get(trace_id)
+                if saved.id == trace_id:
+                    print("Тестовый трейс получен из Langfuse:", client.get_trace_url(trace_id=trace_id) or trace_id)
+                    return 0
+            except ApiError as error:
+                if error.status_code != 404:
+                    raise
+            if attempt < 9:
+                sleep(1)
+        print(f"Сервер пока не подтвердил запись трейса {trace_id}.", file=sys.stderr)
+    except Exception as error:
+        print(f"Не удалось проверить Langfuse ({type(error).__name__}). Проверь адрес и ключи проекта.",
+              file=sys.stderr)
+    return 1
 
 
 class GradingTrace:
-    def __init__(self, directory: Path, model_name: str, langfuse=None):
+    def __init__(self, directory: Path, model_name: str, langfuse=None, *, mode="single"):
         self.id = uuid4().hex
         self.path = directory / f"{self.id}.json"
         self.model_name = model_name
@@ -50,8 +93,18 @@ class GradingTrace:
             "trace_id": self.id,
             "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "model": model_name,
+            "mode": mode,
+            "langfuse_enabled": langfuse is not None,
             "steps": [],
         }
+
+    def record_usage(self):
+        save_usage(self.path.parent, self.data)
+
+    def score_match(self, success):
+        if self.langfuse and self.data["report"]["status"] != "error":
+            self.langfuse.create_score(trace_id=self.id, name="exact_match", value=int(success),
+                                       data_type="BOOLEAN")
 
     @contextmanager
     def run(self, submission_name: str):
@@ -62,6 +115,7 @@ class GradingTrace:
                 name="grade_submission",
                 as_type="agent",
                 input={"submission": submission_name},
+                metadata={"mode": self.data["mode"], "model": self.model_name},
             )
 
         started = perf_counter()
@@ -74,10 +128,15 @@ class GradingTrace:
                     self.data["trace_id"] = self.id
                 yield self.data
                 if root:
-                    metadata = {"cost_rub": self.cost_rub}
+                    metadata = {"cost_rub": self.cost_rub, "mode": self.data["mode"]}
                     if "teacher_review" in self.data:
                         metadata["teacher_review"] = self.data["teacher_review"]
                     root.update(output=self.data.get("report"), metadata=metadata)
+                    if self.cost_rub is not None:
+                        root.score_trace(name="provider_cost_rub", value=self.cost_rub)
+                    report = self.data.get("report", {})
+                    if report.get("status") == "proposed":
+                        root.score_trace(name="proposed_points", value=report["total"])
                     self._find_langfuse_url()
         finally:
             self._root = None
@@ -86,6 +145,8 @@ class GradingTrace:
             self.data["cost_rub"] = self.cost_rub
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.record_usage()
+            save_trace(self.path.parent, self.data)
 
     def _find_langfuse_url(self):
         from httpx import HTTPError
@@ -118,7 +179,7 @@ class GradingTrace:
         try:
             yield event
             if observation:
-                fields = {"usage_details": event.get("usage")} if kind == "generation" else {}
+                fields = {"usage_details": token_counts(event.get("usage", {}))} if kind == "generation" else {}
                 if "cost_rub" in event:
                     fields["metadata"] = {"cost_rub": event["cost_rub"]}
                 observation.update(output=event.get("output"), **fields)

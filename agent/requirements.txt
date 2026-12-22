@@ -4,3 +4,4 @@ langgraph==1.2.20
 pydantic==2.13.5
 python-dotenv==1.2.3
 langfuse==4.15.6
+pytest==8.4.2

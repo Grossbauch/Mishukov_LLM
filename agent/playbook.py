@@ -7,6 +7,7 @@ from openai import APIError
 from pydantic import BaseModel, ConfigDict, Field
 
 from grading_trace import generate
+from scoring import parse_points, point_sum
 
 
 class RuleProposal(BaseModel):
@@ -65,18 +66,22 @@ def teacher_review(model, trace, rubric, submission, report, book):
         previous = grades[key]["points"]
         levels = ", ".join(str(n) for n in sorted(criterion.levels))
         value = input(f"Балл преподавателя ({levels}, предложено {previous}): ").strip()
-        if value not in {str(n) for n in criterion.levels}:
+        try:
+            points = parse_points(value)
+        except ValueError as error:
+            print(error)
+            return result
+        if points not in criterion.levels:
             print("Балл вне уровней рубрики. Поправка пропущена.")
             return result
-        points = int(value)
         reason = input("Объяснение преподавателя: ").strip()
         if not 1 <= len(reason) <= 1500:
             print("Нужно пояснение длиной от 1 до 1500 символов.")
             return result
         result = {"status": "reviewed", "criterion_id": key, "original_points": previous,
-                  "teacher_points": points, "reason": reason, "total": report["total"] - previous + points,
+                  "teacher_points": points, "reason": reason, "total": point_sum([report["total"], -previous, points]),
                   "playbook_update": "skipped"}
-        print(f"Итог преподавателя: {result['total']}/{report['maximum']}.")
+        print(f"По рубрике после правки: {result['total']}/{report['maximum']}.")
         feedback = {"criterion": criterion.model_dump(mode="json"), "submission": submission,
                     "original_grade": grades[key], "teacher_points": points, "teacher_reason": reason}
         analysis = generate(model, trace, "reflect",
