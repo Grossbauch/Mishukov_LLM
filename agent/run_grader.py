@@ -1,85 +1,16 @@
 import argparse
 import json
-import sqlite3
 import sys
 from pathlib import Path
 
-from langchain_core.exceptions import LangChainException
-from openai import APIError
+from grading.service import grade_file, grade_submission, print_report
+from llm.config import EXAMPLES, ConfigError, create_model, load_config, model_id
+from observability.grading_trace import GradingTrace, check_langfuse, open_langfuse
+from memory.playbook import Playbook
+from observability.usage_report import DEFAULT_TRACE_DIR, describe, report_usage, totals, usage_record
 
-from grader import Rubric, build_graph
-from grading_trace import GradingTrace, check_langfuse, open_langfuse
-from history import now
-from playbook import Playbook, teacher_review
-from usage_report import DEFAULT_TRACE_DIR, describe, report_usage, totals, usage_record
-
-ROOT = Path(__file__).resolve().parent
-EXAMPLES = ROOT / "examples"
 DEFAULT_RUBRIC = EXAMPLES / "linear-equation.json"
 DEFAULT_PLAYBOOK = DEFAULT_TRACE_DIR / "playbook.sqlite3"
-
-
-def create_model(model_name: str | None = None, **kwargs):
-    from check_env import chat_model
-
-    return chat_model("cheap", model_name=model_name, max_tokens=1200, max_retries=2, **kwargs)
-
-
-def grade_file(path: Path, rubric: Path, model, trace: GradingTrace, rules_for=None) -> dict:
-    try:
-        submission = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeError) as error:
-        with trace.run(path.name) as run:
-            report = {"status": "error", "reason": str(error)}
-            run["report"] = report
-        return report
-    return grade_submission(submission, path.name, rubric, model, trace, rules_for)
-
-
-def grade_submission(submission: str, name: str, rubric: Path | Rubric, model, trace: GradingTrace,
-                     rules_for=None, review_book=None) -> dict:
-    with trace.run(name) as run:
-        try:
-            submission = submission.strip()
-            if not submission or len(submission) > 12_000:
-                raise ValueError("Нужен текст работы длиной от 1 до 12000 символов.")
-            graph = build_graph(model, rubric, trace, rules_for)
-            result = graph.invoke({"submission": submission})
-            if result["validation_error"]:
-                report = {"status": "manual_review", "reason": result["validation_error"]}
-            else:
-                report = result["report"]
-                if review_book is not None:
-                    print_report(report)
-                    run["teacher_review"] = teacher_review(model, trace, result["rubric"], submission, report, review_book)
-                    run["teacher_review"]["created_at"] = now()
-        except APIError as error:
-            http_status = getattr(error, "status_code", None)
-            details = f" (HTTP {http_status})" if http_status else ""
-            report = {"status": "error", "reason": f"Ошибка API: {type(error).__name__}{details}"}
-            if http_status is not None:
-                report["http_status"] = http_status
-            if http_status == 503:
-                report["reason"] = "API вернул HTTP 503: модель или её провайдер сейчас недоступны."
-        except (OSError, ValueError, LangChainException, sqlite3.Error) as error:
-            report = {"status": "error", "reason": str(error)}
-        run["report"] = report
-    return report
-
-
-def print_report(report: dict):
-    if report["status"] != "proposed":
-        print(f"Требуется проверка преподавателем. {report['reason']}")
-        return
-
-    print(f"Рубрика: {report['rubric_id']} v{report['rubric_version']}")
-    for grade in report["grades"]:
-        print(f"{grade['title']}: {grade['points']}/{grade['maximum']}. {grade['reason']}")
-        if grade["evidence"] is not None:
-            print(f"  Из работы: «{grade['evidence']}»")
-    print(f"Предложение преподавателю: {report['total']}/{report['maximum']}")
-    if any(grade.get("divide_by_solvers") for grade in report["grades"]):
-        print("Это исходные баллы. Для расчёта итога укажи число решивших в history.py --review ID --solvers N.")
 
 
 def print_run(report: dict, trace: GradingTrace, *, show_report=True):
@@ -130,7 +61,8 @@ def run_chat(rubric: Path, model, name: str, trace_dir: Path, langfuse, book=Non
 def main() -> int:
     parser = argparse.ArgumentParser(description="Предложить оценку синтетической работы.")
     parser.add_argument("submission", type=Path, nargs="?")
-    parser.add_argument("--rubric", type=Path, default=DEFAULT_RUBRIC)
+    parser.add_argument("--rubric", type=Path)
+    parser.add_argument("--demo", action="store_true", help="Пример с предзащиты.")
     parser.add_argument("--trace-dir", type=Path, default=DEFAULT_TRACE_DIR)
     parser.add_argument("--model", help="Выбрать модель для одного запуска.")
     parser.add_argument("--ace", action="store_true", help="Использовать подтверждённые правила преподавателя.")
@@ -168,12 +100,18 @@ def main() -> int:
             print(error, file=sys.stderr)
             return 1
 
-    from check_env import ConfigError, model_id
+    if not (args.check_langfuse or args.sync_langfuse):
+        if args.demo:
+            args.rubric = args.rubric or DEFAULT_RUBRIC
+        elif not args.rubric or not (args.submission or args.chat):
+            parser.error("Укажи файл работы или --chat и --rubric. Для примера есть --demo.")
+
+    load_config()
 
     if args.check_langfuse:
         return check_langfuse()
     if args.sync_langfuse:
-        from langfuse_history import sync_history
+        from observability.langfuse_history import sync_history
 
         return sync_history(args.trace_dir)
 

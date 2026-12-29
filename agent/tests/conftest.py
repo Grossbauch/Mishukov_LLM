@@ -15,7 +15,7 @@ def pytest_addoption(parser):
 
 @pytest.fixture(scope="session", autouse=True)
 def version(record_testsuite_property):
-    files = [*ROOT.glob("*.py"), *ROOT.glob("tests/*.py"), ROOT / "examples/probability-rubric.json",
+    files = [*ROOT.glob("*.py"), *ROOT.glob("*/*.py"), ROOT / "examples/probability-rubric.json",
              ROOT / "requirements.txt", ROOT / "pytest.ini"]
     digest = hashlib.sha256()
     for path in sorted(files, key=lambda p: p.relative_to(ROOT).as_posix()):

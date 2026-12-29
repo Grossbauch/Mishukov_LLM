@@ -2,10 +2,11 @@ import json
 
 import pytest
 
-from grader import Criterion, Rubric
-from grading_trace import GradingTrace
-from run_grader import DEFAULT_TRACE_DIR, create_model, grade_submission
-from usage_report import totals, usage_record
+from grading.grader import Criterion, Rubric
+from grading.service import grade_submission
+from llm.config import create_model, load_config, model_id
+from observability.grading_trace import GradingTrace
+from observability.usage_report import DEFAULT_TRACE_DIR, totals, usage_record
 
 
 def task(name, assignment, reference):
@@ -42,8 +43,7 @@ def model(request, record_testsuite_property):
     record_testsuite_property("mode", "live" if live else "not_run")
     if not live:
         pytest.skip("Для оценки моделью нужен явный запуск с --live")
-    from check_env import model_id
-
+    load_config()
     name = model_id()
     record_testsuite_property("model", name)
     return name, create_model(name)

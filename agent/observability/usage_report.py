@@ -5,11 +5,10 @@ import re
 import sys
 from collections import defaultdict
 from decimal import Decimal
-from pathlib import Path
 from uuid import uuid4
 
+from llm.config import ROOT
 
-ROOT = Path(__file__).resolve().parent
 DEFAULT_TRACE_DIR = ROOT / ".grader-runs"
 
 

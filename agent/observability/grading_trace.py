@@ -10,8 +10,8 @@ from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from history import save_trace
-from usage_report import save_usage, token_counts
+from memory.history import save_trace
+from observability.usage_report import save_usage, token_counts
 
 
 def generate(model, trace, name, system, payload, trace_input=None):
@@ -25,9 +25,12 @@ def generate(model, trace, name, system, payload, trace_input=None):
             event["cost_rub"] = cost
         trace.record_usage()
         text = answer.text.strip()
-        if text.startswith(("```json\n", "```\n")) and text.endswith("\n```"):
-            text = text.split("\n", 1)[1].rsplit("\n", 1)[0]
-        event["output"] = {"response": text, "finish_reason": answer.response_metadata.get("finish_reason")}
+        if text.startswith(("```json", "```\n")) and text.endswith("```") and "\n" in text:
+            text = text.split("\n", 1)[1][:-3].strip()
+        finish_reason = answer.response_metadata.get("finish_reason")
+        if finish_reason in ("stop", "length", "tool_calls", "content_filter", "STOP", "MAX_TOKENS"):
+            event["finish_reason"] = finish_reason
+        event["output"] = {"response": text, "finish_reason": finish_reason}
         return text
 
 
@@ -82,7 +85,8 @@ def check_langfuse():
 
 
 class GradingTrace:
-    def __init__(self, directory: Path, model_name: str, langfuse=None, *, mode="single"):
+    def __init__(self, directory: Path, model_name: str, langfuse=None, *, mode="single", private=False):
+        self.private = private
         self.id = uuid4().hex
         self.path = directory / f"{self.id}.json"
         self.model_name = model_name
@@ -112,7 +116,7 @@ class GradingTrace:
         remote = nullcontext()
         if self.langfuse:
             remote = self.langfuse.start_as_current_observation(
-                name="grade_submission",
+                name=self.data["mode"] if self.private else "grade_submission",
                 as_type="agent",
                 input={"submission": submission_name},
                 metadata={"mode": self.data["mode"], "model": self.model_name},
@@ -126,7 +130,12 @@ class GradingTrace:
                     self.id = root.trace_id
                     self.path = self.path.with_name(f"{self.id}.json")
                     self.data["trace_id"] = self.id
-                yield self.data
+                try:
+                    yield self.data
+                finally:
+                    if self.private and "report" in self.data:
+                        self.data["report"] = {k: v for k, v in self.data["report"].items()
+                                               if k in ("status", "total", "maximum", "http_status")}
                 if root:
                     metadata = {"cost_rub": self.cost_rub, "mode": self.data["mode"]}
                     if "teacher_review" in self.data:
@@ -146,7 +155,8 @@ class GradingTrace:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
             self.record_usage()
-            save_trace(self.path.parent, self.data)
+            if not self.private:
+                save_trace(self.path.parent, self.data)
 
     def _find_langfuse_url(self):
         from httpx import HTTPError
@@ -167,6 +177,8 @@ class GradingTrace:
 
     @contextmanager
     def step(self, name: str, kind: str, input_data: dict):
+        if self.private:
+            input_data = {}
         event = {"name": name, "type": kind, "input": input_data}
         self.data["steps"].append(event)
         started = perf_counter()
@@ -182,13 +194,15 @@ class GradingTrace:
                 fields = {"usage_details": token_counts(event.get("usage", {}))} if kind == "generation" else {}
                 if "cost_rub" in event:
                     fields["metadata"] = {"cost_rub": event["cost_rub"]}
-                observation.update(output=event.get("output"), **fields)
+                observation.update(output=None if self.private else event.get("output"), **fields)
         except Exception as error:
             event["error"] = type(error).__name__
             if observation:
                 observation.update(level="ERROR", status_message=event["error"])
             raise
         finally:
+            if self.private:
+                event.pop("output", None)
             event["duration_ms"] = round((perf_counter() - started) * 1000)
             if observation:
                 observation.end()

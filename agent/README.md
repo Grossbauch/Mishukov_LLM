@@ -3,7 +3,7 @@
 ### Юнит-тесты → `../defense/results_unit.xml`
 
 ```powershell
-& '..\.venv\Scripts\python.exe' -X utf8 -m pytest tests/test_unit.py -v --junitxml=../defense/results_unit.xml
+& '..\.venv\Scripts\python.exe' -X utf8 -m pytest tests/test_unit.py tests/test_telegram.py -v --junitxml=../defense/results_unit.xml
 ```
 
 ### Eval с вызовами API → `../defense/results_eval.xml`

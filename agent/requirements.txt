@@ -5,3 +5,9 @@ pydantic==2.13.5
 python-dotenv==1.2.3
 langfuse==4.15.6
 pytest==8.4.2
+python-telegram-bot==22.8
+openpyxl==3.1.5
+python-docx==1.2.0
+pypdf==6.21.4
+defusedxml==0.7.1
+httpx==0.28.1

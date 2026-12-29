@@ -8,8 +8,8 @@ from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 
-from grading_trace import langfuse_url
-from usage_report import report_usage, token_counts
+from observability.grading_trace import langfuse_url
+from observability.usage_report import report_usage, token_counts
 
 
 def history_events(record):

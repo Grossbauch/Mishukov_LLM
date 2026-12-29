@@ -8,11 +8,12 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from grader import Rubric
-from grading_trace import GradingTrace, open_langfuse
-from playbook import Playbook
-from run_grader import DEFAULT_PLAYBOOK, DEFAULT_TRACE_DIR, EXAMPLES, create_model, grade_submission
-from usage_report import describe, totals, usage_record
+from grading.service import grade_submission
+from grading.grader import Rubric
+from observability.grading_trace import GradingTrace, open_langfuse
+from memory.playbook import Playbook
+from llm.config import EXAMPLES, create_model, load_config, model_id
+from observability.usage_report import DEFAULT_TRACE_DIR, describe, totals, usage_record
 
 
 def read_cases(path, rubric):
@@ -90,7 +91,7 @@ def main():
     parser = argparse.ArgumentParser(description="Сравнить точность без памяти и с подтверждённым плейбуком.")
     parser.add_argument("--rubric", type=Path, default=EXAMPLES / "count-rubric.json")
     parser.add_argument("--cases", type=Path, default=EXAMPLES / "ace-holdout.json")
-    parser.add_argument("--playbook", type=Path, default=DEFAULT_PLAYBOOK)
+    parser.add_argument("--playbook", type=Path, default=DEFAULT_TRACE_DIR / "playbook.sqlite3")
     parser.add_argument("--trace-dir", type=Path, default=DEFAULT_TRACE_DIR)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--model")
@@ -101,8 +102,7 @@ def main():
         rules = Playbook(args.playbook).rules_for(rubric)
         if not rules or args.repeats < 1:
             parser.error("Сначала подтверди правило для этой рубрики в --chat --ace. Число повторов должно быть ≥1.")
-        from check_env import model_id
-
+        load_config()
         name = args.model or model_id()
         model = create_model(name)
         client = open_langfuse()

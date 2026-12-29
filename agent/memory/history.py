@@ -9,8 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from scoring import calculate, parse_points, point_sum
-from usage_report import DEFAULT_TRACE_DIR
+from grading.scoring import calculate, parse_points, point_sum
+from observability.usage_report import DEFAULT_TRACE_DIR
 
 
 def now():
@@ -191,7 +191,7 @@ def main():
             import_previous(db, args.trace_dir)
             key = args.show
             if args.absent is not None:
-                from grader import Rubric
+                from grading.grader import Rubric
 
                 rubric = Rubric.model_validate_json(args.rubric.read_text(encoding="utf-8-sig"))
                 key = mark_absent(db, args.absent, rubric)

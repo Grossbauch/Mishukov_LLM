@@ -6,8 +6,8 @@ from langchain_core.exceptions import LangChainException
 from openai import APIError
 from pydantic import BaseModel, ConfigDict, Field
 
-from grading_trace import generate
-from scoring import parse_points, point_sum
+from observability.grading_trace import generate
+from grading.scoring import parse_points, point_sum
 
 
 class RuleProposal(BaseModel):

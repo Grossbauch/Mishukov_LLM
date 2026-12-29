@@ -4,11 +4,12 @@ from unittest.mock import Mock
 import pytest
 from langchain_core.messages import AIMessage
 
-from grader import Rubric, validate_proposal
-from grading_trace import GradingTrace
-from playbook import Playbook, teacher_review
-from run_grader import EXAMPLES, grade_submission
-from scoring import calculate
+from grading.grader import Rubric, validate_proposal
+from grading.service import grade_submission
+from llm.config import EXAMPLES
+from observability.grading_trace import GradingTrace
+from memory.playbook import Playbook, teacher_review
+from grading.scoring import calculate
 
 
 @pytest.fixture
