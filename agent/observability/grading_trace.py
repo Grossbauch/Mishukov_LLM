@@ -1,6 +1,8 @@
 import json
 import os
 import sys
+import httpx
+import socket
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from math import isfinite
@@ -9,6 +11,7 @@ from time import perf_counter, sleep
 from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from openai import APIConnectionError
 
 from memory.history import save_trace
 from observability.usage_report import save_usage, token_counts
@@ -17,7 +20,18 @@ from observability.usage_report import save_usage, token_counts
 def generate(model, trace, name, system, payload, trace_input=None):
     with trace.step(name, "generation", trace_input or payload) as event:
         trace.record_usage()
-        answer = model.invoke([SystemMessage(system), HumanMessage(json.dumps(payload, ensure_ascii=False))])
+        messages = [SystemMessage(system), HumanMessage(json.dumps(payload, ensure_ascii=False))]
+        try:
+            answer = model.invoke(messages)
+        except APIConnectionError as exc:
+            cause = exc
+            while cause is not None and not isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, socket.gaierror)):
+                cause = cause.__cause__
+            if cause is None or not trace.private:
+                raise
+            event["connection_retry"] = type(cause).__name__
+            sleep(1)
+            answer = model.invoke(messages)
         raw_usage = answer.response_metadata.get("token_usage") or {}
         event["usage"] = {k: v for k, v in (answer.usage_metadata or raw_usage).items() if type(v) is int}
         cost = raw_usage.get("cost_rub")
@@ -141,8 +155,9 @@ class GradingTrace:
                     if "teacher_review" in self.data:
                         metadata["teacher_review"] = self.data["teacher_review"]
                     root.update(output=self.data.get("report"), metadata=metadata)
-                    if self.cost_rub is not None:
-                        root.score_trace(name="provider_cost_rub", value=self.cost_rub)
+                    costs = [event["cost_rub"] for event in self.data["steps"] if "cost_rub" in event]
+                    if costs:
+                        root.score_trace(name="provider_cost_rub", value=sum(costs))
                     report = self.data.get("report", {})
                     if report.get("status") == "proposed":
                         root.score_trace(name="proposed_points", value=report["total"])

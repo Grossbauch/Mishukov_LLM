@@ -1,0 +1,9 @@
+services:
+  bot:
+    build: .
+    env_file: .env
+    environment:
+      LANGFUSE_BASE_URL: ${LANGFUSE_CONTAINER_URL:-http://host.docker.internal:3000}
+      TELEGRAM_LANGFUSE: "1"
+    volumes:
+      - ./agent/.grader-runs:/app/agent/.grader-runs

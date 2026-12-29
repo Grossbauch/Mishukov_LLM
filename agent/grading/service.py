@@ -2,7 +2,7 @@ import sqlite3
 from pathlib import Path
 
 from langchain_core.exceptions import LangChainException
-from openai import APIError
+from openai import APIConnectionError, APIError, APITimeoutError
 
 from grading.grader import Rubric, build_graph
 from observability.grading_trace import GradingTrace
@@ -38,6 +38,10 @@ def grade_submission(submission: str, name: str, rubric: Path | Rubric, model, t
                     print_report(report)
                     run["teacher_review"] = teacher_review(model, trace, result["rubric"], submission, report, review_book)
                     run["teacher_review"]["created_at"] = now()
+        except APITimeoutError:
+            report = {"status": "error", "error_kind": "timeout", "reason": "Модель не ответила вовремя."}
+        except APIConnectionError:
+            report = {"status": "error", "error_kind": "connection", "reason": "Нет связи с провайдером модели."}
         except APIError as error:
             http_status = getattr(error, "status_code", None)
             details = f" (HTTP {http_status})" if http_status else ""

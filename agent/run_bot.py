@@ -5,9 +5,10 @@ import asyncio
 import logging
 import os
 
+from openai import APIConnectionError, APITimeoutError
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType
-from telegram.error import TelegramError, TimedOut
+from telegram.error import Conflict, TelegramError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, MessageHandler, filters
 
 from llm.config import ConfigError, load_config
@@ -25,6 +26,9 @@ CONFIRMATIONS = {
     "confirm_search": ("Искать", "search"),
     "confirm_new": ("Начать новое задание", "confirm_new"),
     "confirm_edit": ("Сбросить оценки", "confirm_edit"),
+    "confirm_smart": ("Сменить шкалу и сбросить оценки", "confirm_smart"),
+    **{f"confirm_recalc_{mode}": ("Утвердить и пересчитать", f"confirm_recalc_{mode}")
+       for mode in ("rounded_mean", "mean", "sum")},
 }
 
 
@@ -34,6 +38,12 @@ def keyboard(space):
 
     if space.pending in CONFIRMATIONS:
         rows = [[button(*CONFIRMATIONS[space.pending]), button("Отмена", "cancel")]]
+    elif space.pending == "choose_assignment":
+        rows = [
+            [button("Начать новое задание", "new")],
+            [button("Добавить работу к текущему заданию", "work")],
+            [button("Отмена", "cancel")],
+        ]
     elif space.pending_table:
         row = []
         if space.pending_table.plan.answers:
@@ -98,7 +108,10 @@ def telegram_progress(msg):
 
 def build_app(token, allowed, dialogue):
     async def setup(app):
-        await app.bot.set_my_commands([BotCommand("start", "Начать общение")])
+        await app.bot.set_my_commands([
+            BotCommand("start", "Начать общение"),
+            BotCommand("new", "Начать новое задание"),
+        ])
 
     async def receive(update: Update, context):
         msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
@@ -157,6 +170,11 @@ def build_app(token, allowed, dialogue):
                 answer = str(exc)
             except ConfigError:
                 answer = "Не хватает настроек модели. Проверьте MODEL_STRONG, MODEL_CHEAP и настройки API."
+            except APITimeoutError:
+                answer = ("Модель не ответила вовремя. Напишите /status, чтобы посмотреть сохранённое состояние, "
+                          "затем повторите действие.")
+            except APIConnectionError:
+                answer = "Нет связи с провайдером модели. Проверьте сеть и VPN. Состояние задания — /status."
             except Exception as exc:
                 logging.error("Telegram workflow error: %s", type(exc).__name__)
                 answer = "Действие не завершено. Можно попросить показать текущее состояние. " + type(exc).__name__
@@ -172,11 +190,16 @@ def build_app(token, allowed, dialogue):
                                          disable_web_page_preview=True, read_timeout=25)
                 except TelegramError as exc:
                     logging.error("Telegram reply delivery failed: %s", type(exc).__name__)
-                    await msg.reply_text("Не удалось отправить весь ответ. Попросите показать состояние "
-                                         "задания или напишите «Пришли Excel».")
+                    await msg.reply_text("Telegram не подтвердил доставку. Состояние задания — /status. "
+                                         "Для выгрузки напишите «Пришли Excel».")
                     break
 
     async def failed(update, context):
+        if update is None and isinstance(context.error, Conflict):
+            logging.error("Telegram не разрешил опрос обновлений. Остановите другой экземпляр бота "
+                          "с тем же токеном и запустите один. Если конфликт останется, проверьте webhook.")
+            context.application.stop_running()
+            return
         logging.error("Telegram update error: %s", type(context.error).__name__)
 
     app = Application.builder().token(token).post_init(setup).concurrent_updates(8).build()

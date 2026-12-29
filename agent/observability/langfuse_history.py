@@ -28,9 +28,11 @@ def history_events(record):
         yield event("generation-create", f"generation-{index}", traceId=trace_id, name=call["stage"],
                     model=record["model"], startTime=timestamp, usageDetails=token_counts(call),
                     level="ERROR" if call.get("error") else "DEFAULT", metadata={"cost_rub": call["cost_rub"]})
-    if record["cost_rub"] is not None:
+    costs = [call["cost_rub"] for call in record["calls"] if call["cost_rub"] is not None]
+    cost = record["cost_rub"] if record["cost_rub"] is not None else (sum(costs) if costs else None)
+    if cost is not None:
         yield event("score-create", "cost", traceId=trace_id, name="provider_cost_rub",
-                    value=record["cost_rub"], dataType="NUMERIC")
+                    value=cost, dataType="NUMERIC")
 
 
 def sync_history(directory):
@@ -50,8 +52,14 @@ def sync_history(directory):
         with httpx.Client(base_url=url, auth=(public, secret), timeout=10, trust_env=False) as client:
             client.get("/api/public/projects").raise_for_status()
             for record in report["runs"]:
-                if record.get("langfuse_enabled") or record.get("langfuse_url") or record["status"] == "pending":
+                if record["status"] == "pending":
                     continue
+                if record.get("langfuse_enabled") or record.get("langfuse_url"):
+                    existing = client.get(f"/api/public/traces/{record['trace_id']}")
+                    if existing.is_success:
+                        continue
+                    if existing.status_code != 404:
+                        existing.raise_for_status()
                 batch = list(history_events(record))
                 response = client.post("/api/public/ingestion", json={"batch": batch})
                 response.raise_for_status()

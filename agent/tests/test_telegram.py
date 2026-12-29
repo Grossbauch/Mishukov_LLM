@@ -12,7 +12,7 @@ from openpyxl import Workbook, load_workbook
 
 from memory.workspace import Store
 from llm.routing import settings
-from run_bot import build_app
+from run_bot import build_app, keyboard
 from teaching.dialogue import Dialogue
 from teaching.documents import InputError, read_file
 from teaching.planner import ModelError, Planner
@@ -21,6 +21,7 @@ from teaching.search import SearchError, web_search
 
 def design(points=4):
     return {
+        "aggregation": "sum",
         "reference": "Тезис подкреплён примером из текста.",
         "explanation": "Баллы даём за аргумент.",
         "course_notes": "На лекции разбирали метафору.",
@@ -30,7 +31,7 @@ def design(points=4):
 
 
 def assessment(points=3):
-    return {"grades": [{"criterion_id": "example", "points": points, "reason": "Разобран образ.",
+    return {"final_score": points, "grades": [{"criterion_id": "example", "points": points, "reason": "Разобран образ.",
                         "evidence": "метафора"}], "comment": "Хороший пример. Добавь цитату."}
 
 
@@ -213,6 +214,158 @@ def test_workspace_survives_restart_and_preferences_are_private(session):
     bot.handle(1, action="confirm_new")
     state = restored.load(1)
     assert state.preferences == "Кратко" and not state.instructions and not state.assignment
+
+
+def test_new_alias_and_smart_scoring_work_without_model(session):
+    bot, _, calls = session
+    bot.handle(1, "Старое задание", action="task")
+    prompt = ("оценивай работу по методологии smart ты знаешь что это такое? "
+              "за каждый из соблюденных критериев ученик должен получать 1 балл максимум 5. Запомни это.")
+    assert "Начать заново?" in bot.handle(1, "/new").text
+    assert "Подтвердите новое задание" in bot.handle(1, prompt).text
+    assert bot.store.load(1).assignment == "Старое задание"
+    assert "Начато новое задание" in bot.handle(1, "Да").text
+    bot.handle(1, prompt)
+    bot.handle(1, prompt)
+    assert bot.store.load(1).instructions.splitlines() == [
+        "Оценивать цель проекта по SMART.",
+        "За каждый выполненный критерий начислять 1 б. Максимум — 5 б.",
+    ]
+    assert not calls
+
+
+def test_smart_average_and_status_workflow(session):
+    bot, replies, calls = session
+    bot.handle(1, "Цель проекта", action="task")
+    bot.handle(1, "Добавить 5 задач за 2 месяца", action="work")
+    prompt = ("оценивай работу по методологии smart ты знаешь что это такое? за каждый из соблюденных "
+              "критериев ученик должен получать от 0 до 5 баллов, итоговый балл рассчитывается "
+              "по формуле: сумма всех критериев/5")
+    result = bot.handle(1, prompt)
+    assert "сумма баллов по критериям / 5" in result.text
+    assert not calls
+    bot.handle(1, "Да")
+    scores = [5, 4, 3, 5, 2]
+    replies.append({"final_score": 3.8, "grades": [
+        {"criterion_id": key, "points": value, "reason": "Указано в цели.", "evidence": "5 задач"}
+        for key, value in zip("SMART", scores)
+    ], "comment": "Уточните ресурсы."})
+    assert "3.8/5" in bot.handle(1, "Проверяй все").text
+    assert "3.8" in str(bot.store.load(1).papers[0].result["total"])
+    assert bot.handle(1, "покажи").text == bot.handle(1, "/status").text
+    assert [call[0] for call in calls] == ["grading"]
+    assert "будут сброшены" in bot.handle(1, "/smart").text
+    assert bot.store.load(1).papers[0].result is not None
+    bot.handle(1, "Да")
+    assert bot.store.load(1).papers[0].result is None
+
+
+def test_missing_model_total_never_uses_sum(session):
+    bot, replies, calls = session
+    bot.handle(1, "Эссе", action="task")
+    bot.handle(1, "метафора", action="work")
+    replies.append(design(3))
+    generate(bot)
+    bot.handle(1, "Да")
+    incomplete = assessment()
+    incomplete.pop("final_score")
+    replies.extend([incomplete] * 3)
+    bot.handle(1, "Проверь 1")
+    result = bot.store.load(1).papers[0].result
+    assert result["status"] == "manual_review" and "total" not in result
+    assert "final_score" in calls[-1][1]
+
+
+def test_model_designs_calculation_and_returns_final_score_in_excel(session):
+    bot, replies, calls = session
+    bot.handle(1, "Эссе", action="task")
+    bot.handle(1, "метафора", action="work")
+    plan = design(5)
+    plan.update(aggregation="custom", formula="Умножь балл за аргумент на два", final_maximum=10)
+    replies.append(plan)
+    bot.handle(1, "Составь критерии")
+    assert "Умножь балл за аргумент на два" in bot.handle(1, "Да").text
+    bot.handle(1, "Да")
+    replies.append({**assessment(5), "final_score": 10})
+    reply = bot.handle(1, "Проверь 1")
+    assert "итог модели 10/10" in reply.text
+    assert load_workbook(BytesIO(reply.data)).active["C2"].value == 10
+    assert [c[0] for c in calls] == ["draft", "grading"]
+
+
+def test_rounded_mean_preserves_rubric_and_retries_wrong_model_score(session):
+    bot, replies, calls = session
+    bot.handle(1, "Эссе", action="task")
+    bot.handle(1, "метафора", action="work")
+    plan = design(5)
+    plan["criteria"].append({"id": "style", "title": "Стиль", "levels": {"0": "Нет", "5": "Есть"}})
+    replies.append(plan)
+    generate(bot)
+    original = bot.store.load(1).rubric.criteria
+    assert "максимум 5" in bot.handle(1, "/average").text
+    assert bot.store.load(1).rubric.criteria == original
+    bot.handle(1, "Да")
+    answer = assessment(5)
+    answer["grades"].append({"criterion_id": "style", "points": 0, "reason": "Нет", "evidence": None})
+    replies.extend([{**answer, "final_score": 2}, {**answer, "final_score": 3}])
+    assert "3/5" in bot.handle(1, "Проверь 1").text
+    assert "Пересчитай final_score" in calls[-1][1]
+
+
+def test_repeat_teacher_rule_overrides_stale_sum_and_exports_model_score(session):
+    bot, replies, calls = session
+    bot.handle(1, "Цель проекта", action="task")
+    bot.handle(1, "Ввести модуль до сентября", action="work")
+    plan = design(5)
+    plan["criteria"] = [
+        {"id": key, "title": key, "levels": {"0": "Нет", "3": "Частично", "5": "Да"}}
+        for key in "SMART"
+    ]
+    replies.append(plan)
+    generate(bot)
+    state = bot.store.load(1)
+    state.instructions = "Итоговый балл рассчитывать как среднее арифметическое и приводить к целому числу."
+    bot.store.save(1, state)
+    prompt = ("финальная оценка не может быть дробным числом при этом она должна быть от 0 до 5, "
+              "оценивай работу по методологии smart ты знаешь что это такое? за каждый из соблюденных "
+              "критериев ученик должен получать от 0 до 5 баллов, итоговый балл должен быть средним "
+              "числом, при этом целым. формулу для финальной оценки придумай самостоятельно. это примени к критериям.")
+    assert "максимум 5" in bot.handle(1, prompt).text
+    bot.handle(1, "Да")
+    answers = [{"criterion_id": key, "points": value, "reason": "Указано.", "evidence": "модуль"}
+               for key, value in zip("SMART", [5, 5, 3, 5, 5])]
+    replies.extend([{"grades": answers, "final_score": score, "comment": "Обоснуйте ресурсы."}
+                    for score in [23, 5]])
+    reply = bot.handle(1, "Проверь 1 работу")
+    assert "итог модели 5/5" in reply.text
+    assert load_workbook(BytesIO(reply.data)).active["C2"].value == 5
+    assert [call[0] for call in calls] == ["draft", "grading", "grading"]
+    # An existing workspace may already contain the old sum and a complete set of grades.
+    state = bot.store.load(1)
+    state.rubric.aggregation = "sum"
+    state.papers[0].result.update(total=23, maximum=25)
+    bot.store.save(1, state)
+    assert "с 23 на 5" in bot.handle(1, prompt).text
+    bot.handle(1, "Отмена")
+    assert bot.store.load(1).papers[0].result["total"] == 23
+    bot.handle(1, prompt)
+    reply = bot.handle(1, "Да")
+    assert load_workbook(BytesIO(reply.data)).active["C2"].value == 5
+    assert bot.store.load(1).papers[0].result["original_total"] == 23
+
+
+def test_custom_formula_from_teacher(session):
+    bot, replies, calls = session
+    bot.handle(1, "Эссе", action="task")
+    bot.handle(1, "метафора", action="work")
+    replies.append(design(5))
+    generate(bot)
+    assert "Умножь балл на 2" in bot.handle(1, "/formula 10 Умножь балл на 2").text
+    bot.handle(1, "Да")
+    replies.extend([{**assessment(5), "final_score": 11}, {**assessment(5), "final_score": 10}])
+    bot.handle(1, "Проверь 1")
+    assert bot.store.load(1).papers[0].result["total"] == 10
+    assert "Умножь балл на 2" in calls[-1][1]
 
 
 def test_batch_resumes_at_unfinished_paper(session):
@@ -401,7 +554,7 @@ def test_private_bot_rejects_unknown_sender_before_downloading(session):
     msg.reply_text.assert_awaited_once()
 
 
-def test_telegram_start_exposes_no_workflow_commands(session):
+def test_telegram_menu_offers_start_and_new(session):
     dialogue, _, calls = session
     app = build_app("123456:offline", {1}, dialogue)
     msg = SimpleNamespace(text="/start", document=None, reply_text=AsyncMock())
@@ -413,14 +566,48 @@ def test_telegram_start_exposes_no_workflow_commands(session):
     async def simulate():
         set_commands = AsyncMock()
         await app.post_init(SimpleNamespace(bot=SimpleNamespace(set_my_commands=set_commands)))
-        assert [command.command for command in set_commands.call_args.args[0]] == ["start"]
+        assert [command.command for command in set_commands.call_args.args[0]] == ["start", "new"]
         await app.handlers[0][1].callback(update, context)
         assert msg.reply_text.call_args.kwargs["reply_markup"] is None
+        assert "/new" in msg.reply_text.call_args.args[0]
         msg.text = "/grade"
         await app.handlers[0][1].callback(update, context)
         assert not calls and "обычным сообщением" in msg.reply_text.call_args.args[0]
 
     asyncio.run(simulate())
+
+
+def test_new_work_asks_before_replacing_graded_assignment(session):
+    bot, replies, calls = session
+    bot.handle(1, "Найдите метафору", action="task")
+    bot.handle(1, "Моя метафора", action="work")
+    replies.extend([design(3), assessment()])
+    generate(bot)
+    bot.handle(1, action="approve")
+    bot.handle(1, "Проверь все работы")
+    original = bot.store.load(1)
+    assert original.papers[0].result
+    calls.clear()
+    request = "хочу чтобы ты проверил новую работу"
+    reply = bot.handle(1, request)
+    assert not reply.filename and "новое задание" in reply.text
+    menu = keyboard(bot.store.load(1))
+    assert [b.callback_data.split(":")[1] for row in menu.inline_keyboard for b in row] == [
+        "new", "work", "cancel"
+    ]
+    assert "Пришлите работу" in bot.handle(1, action="work").text
+    bot.handle(1, "Другой ответ", action="work")
+    current = bot.store.load(1)
+    assert current.approved and current.rubric == original.rubric
+    assert len(current.papers) == 2 and current.papers[0] == original.papers[0]
+    bot.handle(1, "Проверь новую работу")
+    assert "После подтверждения" in bot.handle(1, action="new").text
+    assert bot.store.load(1).papers == current.papers
+    bot.handle(1, action="cancel")
+    assert bot.store.load(1).papers == current.papers
+    bot.handle(1, "/new")
+    bot.handle(1, action="confirm_new")
+    assert not bot.store.load(1).papers and not calls
 
 
 def test_draft_before_assignment_preserves_method_and_uses_selected_source(session, monkeypatch, tmp_path):

@@ -1,13 +1,14 @@
 """Score a submission against an approved rubric."""
 
 import json
-from typing import TypedDict
+from fractions import Fraction
+from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from observability.grading_trace import generate
-from grading.scoring import parse_points, point_sum
+from grading.scoring import number, parse_points
 
 
 class Criterion(BaseModel):
@@ -39,9 +40,39 @@ class Rubric(BaseModel):
     assignment: str = Field(min_length=1)
     reference: str = Field(min_length=1)
     criteria: list[Criterion] = Field(min_length=1)
+    aggregation: Literal["sum", "mean", "rounded_mean", "custom"] = "sum"
+    formula: str = Field(default="", max_length=800)
+    final_maximum: int | float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+    @property
+    def maximum(self):
+        if self.aggregation == "custom":
+            return self.final_maximum
+        return self.aggregate(max(c.levels) for c in self.criteria)
+
+    @property
+    def calculation(self):
+        if self.aggregation == "custom":
+            return self.formula
+        if self.aggregation == "sum":
+            return "сумма баллов по критериям"
+        rule = f"сумма баллов по критериям / {len(self.criteria)}"
+        if self.aggregation == "rounded_mean":
+            rule += ", округлить до целого (0,5 вверх)"
+        return rule
+
+    def aggregate(self, points):
+        if self.aggregation == "custom":
+            raise ValueError("Для этой формулы нужен итог модели.")
+        total = sum((Fraction(str(value)) for value in points), Fraction())
+        if self.aggregation == "rounded_mean":
+            return int(total / len(self.criteria) + Fraction(1, 2))
+        return number(total / len(self.criteria) if self.aggregation == "mean" else total)
 
     @model_validator(mode="after")
     def check_ids(self):
+        if self.aggregation == "custom" and (not self.formula.strip() or self.final_maximum is None):
+            raise ValueError("Для своей формулы укажи правило расчёта и максимум.")
         if len({item.id for item in self.criteria}) != len(self.criteria):
             raise ValueError("Идентификаторы критериев должны быть уникальны.")
         return self
@@ -60,6 +91,14 @@ class Proposal(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     grades: list[CriterionGrade]
+    final_score: int | float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("final_score", mode="before")
+    @classmethod
+    def numeric_score(cls, value):
+        if type(value) not in (int, float):
+            raise ValueError("Итог должен быть числом.")
+        return value
     comment: str | None = Field(default=None, max_length=1500)
 
 
@@ -84,7 +123,7 @@ SYSTEM = """Ты ассистент преподавателя. Предложи
 {"criterion_id":"...","points":0,"reason":"короткое объяснение по рубрике","evidence":null}.
 Дай ровно одну запись для каждого критерия. evidence — короткая дословная цитата
 из работы или null, если нужное действие отсутствует. Для положительных баллов
-приведи цитату, которая подтверждает выбранный уровень. Итог подсчитает программа."""
+приведи цитату, которая подтверждает выбранный уровень."""
 
 
 def parse_proposal(raw: str, rubric: Rubric, submission: str) -> Proposal:
@@ -111,6 +150,13 @@ def parse_proposal(raw: str, rubric: Rubric, submission: str) -> Proposal:
         elif not grade.evidence or grade.evidence not in submission:
             raise ValueError(f"{criterion.id}: цитата должна встречаться в тексте работы дословно.")
         grades.append(grade)
+    if rubric.aggregation in ("rounded_mean", "custom") and proposal.final_score is None:
+        raise ValueError("Добавь числовое поле final_score в корень JSON.")
+    if proposal.final_score is not None:
+        if proposal.final_score > rubric.maximum:
+            raise ValueError(f"Итог выше максимума {rubric.maximum}.")
+        if rubric.aggregation != "custom" and proposal.final_score != rubric.aggregate(g.points for g in grades):
+            raise ValueError(f"Пересчитай final_score по текущим grades. Формула — {rubric.calculation}.")
     return proposal.model_copy(update={"grades": grades})
 
 
@@ -137,6 +183,12 @@ def build_graph(model, rubric_path, trace, rules_for=None, *, context=None):
     def propose_grades(state: GradingState):
         attempt = state.get("attempts", 0) + 1
         system = f"{SYSTEM}\n\nРубрика:\n{state['rubric'].model_dump_json()}"
+        rubric = state["rubric"]
+        if context is not None or rubric.aggregation in ("rounded_mean", "custom"):
+            system += (f"\nСам вычисли итог по утверждённому правилу: {rubric.calculation}. "
+                       f"Верни в корне JSON числовое поле final_score от 0 до {rubric.maximum}.")
+        else:
+            system += "\nИтог подсчитает программа. Поле final_score пропусти."
         if state.get("rules"):
             hints = [{"criterion_id": r["criterion_id"], "rule": r["rule"]} for r in state["rules"]]
             system += ("\nПодтверждённые пояснения преподавателя к указанным критериям. "
@@ -169,6 +221,8 @@ def build_graph(model, rubric_path, trace, rules_for=None, *, context=None):
         with trace.step("verify_grades", "tool", {"attempt": state["attempts"]}) as event:
             try:
                 proposal = parse_proposal(state["raw_proposal"], rubric, state["submission"])
+                if context is not None and proposal.final_score is None:
+                    raise ValueError("Сам рассчитай итог и верни число в обязательном поле final_score в корне JSON.")
                 if context is not None and not (proposal.comment or "").strip():
                     raise ValueError("Отсутствует комментарий студенту в поле comment.")
                 grades = proposal.grades
@@ -186,8 +240,9 @@ def build_graph(model, rubric_path, trace, rules_for=None, *, context=None):
                 "rubric_id": rubric.id,
                 "rubric_version": rubric.version,
                 "grades": details,
-                "total": point_sum(item["points"] for item in details),
-                "maximum": point_sum(item["maximum"] for item in details),
+                "total": (rubric.aggregate(item["points"] for item in details)
+                          if context is None and proposal.final_score is None else proposal.final_score),
+                "maximum": rubric.maximum,
             }
             if proposal.comment:
                 report["comment"] = proposal.comment.strip()

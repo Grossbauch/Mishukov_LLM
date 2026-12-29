@@ -7,6 +7,9 @@ from collections import defaultdict
 from decimal import Decimal
 from uuid import uuid4
 
+from defusedxml.ElementTree import parse
+from xml.etree.ElementTree import ParseError
+
 from llm.config import ROOT
 
 DEFAULT_TRACE_DIR = ROOT / ".grader-runs"
@@ -116,6 +119,33 @@ def collect(directory, archive=None):
                 records[item["trace_id"]] = item
         except (OSError, ValueError, TypeError, KeyError):
             skipped.append(path.name)
+    if archive:
+        xml = ROOT.parent / "defense" / "results_eval.xml"
+        if xml.is_file():
+            try:
+                for suite in parse(xml).findall(".//testsuite"):
+                    model = {p.get("name"): p.get("value") for p in suite.findall("properties/property")}
+                    if model.get("mode") != "live" or not model.get("model"):
+                        continue
+                    for case in suite.findall("testcase"):
+                        data = {p.get("name"): p.get("value") for p in case.findall("properties/property")}
+                        trace_id = data.get("trace_id", "")
+                        if not re.fullmatch("[0-9a-f]{32}", trace_id) or trace_id in records:
+                            continue
+                        cost = float(data["cost_rub"]) if data.get("cost_rub") not in {None, "None", "unknown"} else None
+                        calls = []
+                        if data.get("calls") == "1":
+                            call = {"stage": "archived-eval", "cost_rub": cost}
+                            if str(data.get("tokens")).isdigit():
+                                call["total"] = int(data["tokens"])
+                            calls.append(call)
+                        records[trace_id] = {
+                            "trace_id": trace_id, "started_at": suite.get("timestamp"), "model": model["model"],
+                            "summary_only": True, "status": data.get("status", "unknown"),
+                            "cost_rub": cost, "calls": calls, "langfuse_url": None,
+                        }
+            except (OSError, ParseError, ValueError, TypeError) as exc:
+                skipped.append(f"{xml.name} ({type(exc).__name__})")
     by_model = defaultdict(list)
     for item in records.values():
         by_model[item["model"]].append(item)

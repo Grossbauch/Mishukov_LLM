@@ -8,20 +8,22 @@ from langchain_core.exceptions import LangChainException
 from openai import APIError
 from openpyxl.utils import column_index_from_string
 
-from grading.scoring import point_sum
+from grading.grader import Criterion, Rubric
 from llm.config import ConfigError
 from memory.workspace import ColumnPlan, Paper, Workspace, WorkTable
 from teaching.documents import (
     MAX_MATERIAL, TABLE_FORMATS, InputError, column_details,
     read_file, read_work_rows, spreadsheet, work_papers,
 )
-from teaching.planner import ModelError
+from teaching.planner import ModelError, wants_rounded_mean
 from teaching.search import provider, web_search
 
 
 WELCOME = """Здравствуйте! Пришлите условие задания или таблицу с ответами. Можно приложить лекцию и написать, что важно при проверке.
 
 Я помогу составить критерии, а после вашего согласия проверю работы и подготовлю Excel с оценками и комментариями.
+
+Чтобы начать другое задание, отправьте /new.
 
 Используйте обезличенные работы. Текст сообщений и материалы для проверки обрабатывает провайдер модели."""
 ASK = {
@@ -47,6 +49,8 @@ def status(space):
     manual = sum((p.result or {}).get("status") == "manual_review" for p in space.papers)
     stage = "утверждены" if space.approved else "на согласовании"
     criteria = f"v{space.version}, {stage}" if space.rubric else "не составлены"
+    if space.rubric:
+        criteria += f". Итог — {space.rubric.calculation}, максимум {space.rubric.maximum}"
     waiting = len(space.papers) - scored - manual
     return (f"Работ — {len(space.papers)}. С оценкой — {scored}. В очереди — {waiting}. "
             f"Вручную — {manual}.\nКритерии — {criteria}.")
@@ -73,8 +77,8 @@ def draft_checklist(space):
 
 def preview(space):
     rubric = space.rubric
-    maximum = point_sum(max(c.levels) for c in rubric.criteria)
-    lines = [f"Критерии v{space.version} · максимум {maximum}"]
+    lines = [f"Критерии v{space.version} · максимум {rubric.maximum}",
+             f"Итог — {rubric.calculation}."]
     for index, c in enumerate(rubric.criteria, 1):
         levels = []
         for score, condition in sorted(c.levels.items(), reverse=True):
@@ -94,7 +98,7 @@ def describe_paper(paper):
         return f"{paper.label} · нужна ручная проверка. {report['reason']}"
     grades = "\n".join(f"• {g['title']} — {g['points']}/{g['maximum']}. {g['reason']}"
                        for g in report["grades"])
-    return (f"{paper.label} · предложено {report['total']}/{report['maximum']}\n{grades}\n"
+    return (f"{paper.label} · итог модели {report['total']}/{report['maximum']}\n{grades}\n"
             f"Комментарий студенту\n{report['comment']}")
 
 
@@ -139,6 +143,46 @@ def output_titles(text):
     return titles
 
 
+def change_calculation(space, calculation, *, confirmed=False):
+    rubric = space.rubric
+    if not rubric:
+        raise InputError("Сначала составьте критерии.")
+    if rubric.aggregation == calculation:
+        return Reply(preview(space))
+    revised = rubric.model_copy(update={"version": str(space.version + 1), "aggregation": calculation,
+                                        "formula": "", "final_maximum": None})
+    updates = []
+    for paper in space.papers:
+        result = paper.result
+        if not result or result["status"] != "proposed":
+            continue
+        grades = result.get("grades", [])
+        points = {g["criterion_id"]: g["points"] for g in grades}
+        if len(grades) != len(rubric.criteria) or any(
+            points.get(c.id) not in c.levels for c in rubric.criteria
+        ):
+            raise InputError("Сохранённые баллы расходятся с критериями. Пересчёт отменён.")
+        updates.append((result, revised.aggregate(points.values())))
+    if updates and not confirmed:
+        space.pending = "confirm_recalc_" + calculation
+        return Reply(f"Новый итог — {revised.calculation}. Максимум {revised.maximum}. "
+                     f"Пересчитать {len(updates)} оценок по сохранённым баллам без повторного вызова модели? "
+                     f"Первый итог изменится с {updates[0][0]['total']} на {updates[0][1]}. "
+                     "Работы и баллы по критериям сохранятся.")
+    space.rubric = revised
+    space.version += 1
+    space.approved = confirmed
+    space.instructions = append_rule(space.instructions, f"Итоговая формула: {revised.calculation}.")
+    for result, score in updates:
+        result.setdefault("original_total", result["total"])
+        result.update(total=score, maximum=revised.maximum, rubric_version=revised.version,
+                      recalculated=True)
+    if updates:
+        return table_reply(space, f"Пересчитано работ — {len(updates)}. Итог — {revised.calculation}. "
+                           f"Максимум {revised.maximum}. Критерии v{space.version} утверждены.")
+    return Reply(preview(space))
+
+
 class Dialogue:
     def __init__(self, store, planner):
         self.store = store
@@ -150,8 +194,10 @@ class Dialogue:
         if action:
             command = action
             count = 1
-        elif text.partition("@")[0] == "/start" and not attachment:
-            command, text, count = "start", "", 1
+        elif text.partition("@")[0] in ("/start", "/new", "/status", "/smart", "/average") and not attachment:
+            command, text, count = text.partition("@")[0][1:], "", 1
+        elif text.startswith("/formula ") and not attachment:
+            command, text, count = "formula", text.split(maxsplit=1)[1], 1
         elif text.startswith("/"):
             return Reply("Напишите обычным сообщением, что хотите сделать. " + ASK["task"])
         else:
@@ -162,11 +208,12 @@ class Dialogue:
         if attachment and command not in ("task", "lecture", "work"):
             raise InputError("Пришлите файл с подписью, например «Это учебный материал» или «Это ответы студентов».")
         if command == "new" and (space.assignment or space.materials or space.instructions or space.sources
-                                 or space.papers or space.pending_table):
+                                 or space.papers or space.pending_table or space.rubric):
             space.pending = "confirm_new"
             self.store.save(teacher, space)
-            return Reply("Начать заново? Текущие работы и оценки будут удалены. Можно сначала попросить файл с оценками.")
-        if command in ("confirm_new", "confirm_edit") and space.pending != command:
+            return Reply("Начать заново? После подтверждения я удалю текущее задание, критерии, работы и оценки. "
+                         "Чтобы сначала сохранить результаты, напишите «Пришли Excel».")
+        if command in ("confirm_new", "confirm_edit", "confirm_smart") and space.pending != command:
             raise InputError("Сначала попросите начать новое задание или пересмотреть оценки.")
         if command == "confirm_new":
             space = Workspace(preferences=space.preferences)
@@ -199,12 +246,67 @@ class Dialogue:
         if not attachment and re.fullmatch(r"(да|согласен|согласна|подтверждаю)[.!]?", text, re.I):
             return self._confirmation(space), "", 1
         if not attachment:
+            if (space.rubric and not space.pending_table and wants_rounded_mean(text)
+                    and not text.endswith("?") and not re.search(r"\b(?:добавь|убери|удали|замени)\b", text, re.I)
+                    and re.search(r"итог|финальн|пересчит|оцени|балл|округл", text, re.I)):
+                return "average", "", 1
+            if (space.rubric and wants_rounded_mean(space.instructions)
+                    and re.fullmatch(r"пересчитай(?:те)? (?:итог|итоги|оценки|баллы)[.!]?", text, re.I)):
+                return "average", "", 1
+            if space.rubric and ("средн" in space.instructions.lower() or space.rubric.aggregation == "mean"):
+                limit = re.search(r"от\s+0\s+до\s+(\d+)\s*[.!]?$", text, re.I)
+                if (re.fullmatch(r"(?:да,?\s*)?округл(?:ить|ять) арифметически[.!]?", text, re.I)
+                        or (limit and "округл" in space.instructions.lower()
+                            and re.search(r"максимум|итогов|финальн", text, re.I)
+                            and all(max(c.levels) == int(limit[1]) for c in space.rubric.criteria))):
+                    return "average", "", 1
+            if re.fullmatch(r"(?:составь|составить|пересоставь) критерии[.!]?", text, re.I):
+                return "draft", "", 1
+            if re.fullmatch(r"(?:(?:начни|создай|начать|хочу начать)\s+)?новое задание[.!]?", text, re.I):
+                return "new", "", 1
+            if re.fullmatch(
+                r"(?:хочу(?:,? чтобы ты)? )?(?:(?:проверь|проверить|проверил|оцени|оценить|оценил) )?"
+                r"(?:новую работу|новая работа|другую работу|другая работа)[.!?]?",
+                " ".join(text.split()), re.I,
+            ):
+                if space.pending_table:
+                    return "clarify", "Сначала подтвердите или отмените загрузку таблицы. Для нового задания есть /new.", 1
+                if space.assignment or space.papers or space.rubric or space.instructions or space.materials:
+                    return "choose_assignment", "", 1
+                return "task", "", 1
+            if (re.search(r"\bsmart\b", text, re.I)
+                    and re.search(r"\bот\s+0\s+до\s+5\b|\b0\s*[-–—]\s*5\b", text)
+                    and re.search(r"сумм[ауы]\s+[^\n]*?\s*/\s*5\b", text, re.I)
+                    and not re.search(r"округл|целым|целое|дробн|вес", text, re.I)):
+                return "smart", "", 1
+            smart = re.fullmatch(
+                r"оценивай\s+(?:работу|цель(?: проекта)?)\s+по\s+(?:методологи[ие]\s+)?smart"
+                r"(?:[.!?,]?\s+ты знаешь[, ]+что это такое[?])?[.!?,]?\s+"
+                r"(?:за каждый (?:из )?(?:соблюд[её]нн(?:ых|ый)|выполненн(?:ых|ый)) критери(?:ев|й)\s+"
+                r"(?:ученик должен получать\s+)?)"
+                r"(\d{1,3})\s*балл(?:а|ов)?[.,]?\s+максимум\s*[-–—]?\s*(\d{1,3})"
+                r"(?:\s*балл(?:а|ов)?)?\.?(?:\s+запомни(?: это)?)?[.!]?",
+                " ".join(text.split()), re.I,
+            )
+            if smart:
+                if space.pending == "confirm_new":
+                    return "clarify", "Подтвердите новое задание словом «Да» или нажмите «Отмена».", 1
+                points, maximum = map(int, smart.groups())
+                if not 0 < points <= maximum:
+                    return "clarify", "Укажите положительный балл за критерий и максимум не ниже этого балла.", 1
+                rules = (f"Оценивать цель проекта по SMART.\nЗа каждый выполненный критерий начислять "
+                         f"{points} б. Максимум — {maximum} б.")
+                return "rules", rules, 1
             if re.fullmatch(r"(?:покажи\s+)?(?:критерии|рубрику)(?:\s+оценивания)?[.!?]?", text, re.I):
                 return "show_rubric", "", 1
-            if re.fullmatch(r"что с проверкой(?:\s+а)?[.!?*]?", text, re.I):
+            if re.fullmatch(
+                r"(?:что с проверкой(?:\s+а)?|покажи|статус|(?:попросите\s+)?(?:покажи|показать)\s+"
+                r"(?:текущее\s+)?состояние(?:\s+задания)?)\s*[.!?*]?", text, re.I
+            ):
                 return "status", "", 1
             request = re.fullmatch(
-                r"(?:проверь|проверить|оцени|оценить)\s+(?:(первые|первых|следующие|следующих)\s+)?"
+                r"(?:проверь|проверить|проверяй|оцени|оценить|оценивай)\s+"
+                r"(?:(первые|первых|следующие|следующих)\s+)?"
                 r"([1-9]\d*|все(?: оставшиеся)?|оставшиеся)(?:\s+(?:работ[уыа]?|ответы?)(?: студентов)?)?[.!]?",
                 text.casefold(),
             )
@@ -217,6 +319,9 @@ class Dialogue:
                 return "results", "", 1
         intent = self.planner.interpret(space, text, attachment[0] if attachment else "")
         command = intent.action
+        if (space.rubric and not attachment and command in ("revise", "rules")
+                and intent.calculation and "?" not in text):
+            return "calculation", intent.calculation, 1
         if command == "clarify":
             if attachment:
                 return "clarify", (intent.reply or "Это условие, материал или работа ученика?") + (
@@ -243,6 +348,9 @@ class Dialogue:
             text = intent.guidance
             updated = append_rule(remaining, text)
             if set(previous.splitlines()) == set(updated.splitlines()):
+                if (space.rubric and attr == "instructions" and wants_rounded_mean(updated)
+                        and space.rubric.aggregation != "rounded_mean"):
+                    return "average", "", 1
                 return "clarify", "Это правило уже сохранено.\n" + updated, 1
             setattr(space, attr, remaining)
         if command in ("lookup", "use_sources"):
@@ -258,8 +366,10 @@ class Dialogue:
         return command, text, intent.count
 
     def _confirmation(self, space):
+        if space.pending.startswith("confirm_recalc_"):
+            return space.pending
         actions = {"confirm_new": "confirm_new", "confirm_edit": "confirm_edit",
-                   "confirm_draft": "generate", "confirm_search": "search"}
+                   "confirm_draft": "generate", "confirm_search": "search", "confirm_smart": "confirm_smart"}
         if space.pending in actions:
             return actions[space.pending]
         if space.pending_table:
@@ -275,8 +385,12 @@ class Dialogue:
             return Reply(WELCOME + ("\n\n" + status(space) if space.assignment else ""))
         if command == "new":
             return Reply("Начато новое задание. Общие предпочтения сохранены.\n" + ASK["task"])
+        if command == "choose_assignment":
+            space.pending = command
+            return Reply("Начать новое задание или добавить работу к текущему? "
+                         "При добавлении сохранятся утверждённые критерии и уже выставленные оценки.")
         if command == "status":
-            if pending.startswith("confirm_"):
+            if pending.startswith("confirm_") or pending == "choose_assignment":
                 space.pending = pending
             note = "\nТаблица ждёт подтверждения столбцов." if space.pending_table else ""
             return Reply(status(space) + note)
@@ -300,6 +414,38 @@ class Dialogue:
                 paper.result = None
             space.approved = False
             return Reply("Оценки сброшены. Напишите, что изменить в критериях.")
+        if command.startswith("confirm_recalc_"):
+            if pending != command:
+                raise InputError("Предложение пересчёта устарело.")
+            return change_calculation(space, command.removeprefix("confirm_recalc_"), confirmed=True)
+        if command in ("average", "calculation"):
+            return change_calculation(space, "rounded_mean" if command == "average" else text)
+        if command == "formula":
+            if not space.rubric:
+                raise InputError("Сначала составьте критерии.")
+            if any(p.result is not None for p in space.papers):
+                raise InputError("Уже есть оценки. Сначала попросите пересмотреть их и подтвердите сброс.")
+            parts = text.split(maxsplit=1)
+            if len(parts) != 2 or not re.fullmatch(r"\d+(?:[.,]\d+)?", parts[0]):
+                raise InputError("Пример: /formula 10 Первый критерий × 0,7 + второй × 0,3")
+            maximum = float(parts[0].replace(",", "."))
+            if not 0 < maximum <= 100000 or len(parts[1]) > 800:
+                raise InputError("Максимум должен быть от 0 (исключая 0) до 100000, правило — до 800 символов.")
+            changes = {"aggregation": "custom", "formula": parts[1], "final_maximum": maximum}
+            if any(getattr(space.rubric, key) != value for key, value in changes.items()):
+                space.version += 1
+                space.rubric = space.rubric.model_copy(update={"version": str(space.version), **changes})
+                space.approved = False
+            return Reply(preview(space))
+        if command in ("smart", "confirm_smart"):
+            if pending in ("confirm_new", "confirm_edit"):
+                space.pending = pending
+                return Reply("Сначала завершите или отмените текущее подтверждение.")
+            if command == "smart" and any(p.result is not None for p in space.papers):
+                space.pending = "confirm_smart"
+                return Reply("Перейти на SMART от 0 до 5? После подтверждения старые оценки будут сброшены, "
+                             "а работы сохранятся. Можно сначала сказать «Пришли Excel».")
+            return self._smart_rubric(space)
         graded = any(p.result for p in space.papers)
         if graded and command in (
             "lecture", "draft", "generate", "rules", "global", "clear_global", "method", "use_sources", "clear_search"
@@ -407,12 +553,16 @@ class Dialogue:
                          + ("Если всё готово, можно составить критерии." if space.assignment else ASK["task"]))
         if space.pending_table and command in ("draft", "generate", "grade", "grade_first", "grade_manual"):
             raise InputError("Сначала подтвердите столбцы таблицы или отмените её загрузку.")
+        if (command in ("grade", "grade_first", "grade_manual", "approve")
+                and space.rubric and space.rubric.aggregation == "sum"
+                and wants_rounded_mean(space.instructions) and "Итоговая формула:" not in space.instructions):
+            return change_calculation(space, "rounded_mean")
         if command in ("grade", "grade_first", "grade_manual"):
             return self._grade(teacher, space, count, command, progress)
         if command == "results":
             if not space.rubric or not any(p.result for p in space.papers):
                 raise InputError("Пока нет результатов.")
-            if pending in ("confirm_new", "confirm_edit"):
+            if pending.startswith("confirm_"):
                 space.pending = pending
             return table_reply(space, "Таблица с баллами и комментариями.")
         if command == "draft":
@@ -465,6 +615,36 @@ class Dialogue:
             return Reply(f"{scope} обновлены.\n{saved or 'Пока нет правил.'}\n\n"
                          + ("Можно составить критерии." if space.assignment or space.tables else ASK["task"]))
         raise InputError("Уточните, что хотите сделать с заданием или работами.")
+
+    def _smart_rubric(self, space):
+        aspects = {
+            "S": ("Конкретность", "Ясен результат и объект изменений."),
+            "M": ("Измеримость", "Есть проверяемый показатель и целевое значение."),
+            "A": ("Достижимость", "Выполнимость обоснована ресурсами, сроками или ограничениями."),
+            "R": ("Релевантность", "Цель напрямую связана с заявленной проблемой."),
+            "T": ("Ограниченность во времени", "Срок достижения задан однозначно."),
+        }
+        levels = {
+            0: "Признак отсутствует.",
+            1: "Есть слабый намёк на признак.",
+            2: "Признак обозначен, но важные детали отсутствуют.",
+            3: "Признак в основном понятен, остаётся существенное уточнение.",
+            4: "Признак выражен ясно, есть небольшое уточнение.",
+            5: "Признак полностью выполнен.",
+        }
+        space.version += 1
+        rubric = Rubric(
+            id=space.uid, version=str(space.version),
+            assignment=(space.assignment or "Оценить формулировку цели проекта по SMART."),
+            reference="Оцени по формулировке цели. Используй описание проблемы и проекта только как контекст.",
+            criteria=[Criterion(id=key, title=f"{key} — {title}", levels={
+                score: f"{description} {target}" for score, description in levels.items()
+            }) for key, (title, target) in aspects.items()],
+            aggregation="mean",
+        )
+        space.invalidate()
+        space.rubric = rubric
+        return Reply(preview(space))
 
     def _method(self, space, text):
         if text not in space.instructions.splitlines():
@@ -568,7 +748,9 @@ class Dialogue:
         if len({p.label for p in all_papers}) != len(all_papers):
             raise InputError("ID повторяются. Задайте уникальные коды работ. Загрузка отменена целиком.")
         space.papers = all_papers
-        if not space.approved:
+        if not space.approved and not any(p.result is not None for p in all_papers) and not (
+            space.rubric and space.rubric.aggregation in ("mean", "rounded_mean", "custom")
+        ):
             space.invalidate()
         if not space.assignment:
             action = "Пришлите условие задания, чтобы я мог подготовить критерии."
@@ -591,7 +773,8 @@ class Dialogue:
         else:
             selected = [p for p in space.papers if p.result is None][:limit]
         if not selected:
-            return table_reply(space, "В этой выборке нет новых работ для проверки.")
+            return table_reply(space, "В этой выборке нет новых работ для проверки. "
+                               "Для другого задания отправьте /new.")
         if progress:
             progress(0, len(selected))
         completed = 0
@@ -605,7 +788,8 @@ class Dialogue:
         except (ModelError, APIError, LangChainException) as error:
             if not completed:
                 raise
-            note = f"Проверка прервалась ({type(error).__name__}). Сохранено {completed} из {len(selected)}."
+            reason = str(error) if isinstance(error, ModelError) and str(error) else "Проверка прервалась."
+            note = f"{reason} Сохранено {completed} из {len(selected)}."
             return table_reply(space, note)
         remaining = sum(p.result is None for p in space.papers)
         manual = sum((p.result or {}).get("status") == "manual_review" for p in space.papers)

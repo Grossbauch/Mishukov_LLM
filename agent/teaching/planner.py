@@ -15,6 +15,15 @@ class ModelError(Exception):
     pass
 
 
+def wants_rounded_mean(text):
+    """Recognize an explicit equal-weight mean rounded to a whole point."""
+    text = " ".join(text.casefold().replace("ё", "е").split())
+    if re.search(r"взвеш|вес(?:а|ом|ами)?\b|коэффициент|процент|не\s+(?:округл|усредн|средн)|до десятых|до сотых", text):
+        return False
+    return bool(re.search(r"\bсредн(?:ее|его|им|ему|яя|ей|юю)\b|усредн", text)
+                and re.search(r"\bцел(?:ое|ого|ым|ому|ую|ой)\b|округл\w* арифметически|арифметическ\w* округл", text))
+
+
 class Intent(BaseModel):
     action: Literal[
         "task", "lecture", "work", "columns", "method", "lookup", "use_sources", "clear_search",
@@ -28,6 +37,7 @@ class Intent(BaseModel):
     replace_rules: list[int] = Field(default_factory=list)
     await_input: bool = False
     guidance: str = Field(default="", max_length=3500)
+    calculation: Literal["rounded_mean", "mean", "sum"] | None = None
 
     @model_validator(mode="after")
     def require_rule(self):
@@ -77,10 +87,16 @@ class Draft(BaseModel):
     course_notes: str = Field(max_length=1800)
     criteria: list[Criterion] = Field(min_length=1, max_length=10)
     inferred_assignment: str = Field(default="", max_length=1600)
+    aggregation: Literal["sum", "mean", "rounded_mean", "custom"]
+    formula: str = Field(default="", max_length=800)
+    final_maximum: int | float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 ROUTE = """Определи намерение преподавателя из сообщения и состояния диалога.
 Верни только JSON с action и, если нужно, reply, query, count, first, await_input, guidance или replace_rules.
+Если меняется только способ расчёта уже составленной рубрики, верни action="revise",
+guidance с формулой и calculation: rounded_mean (среднее с округлением до целого),
+mean (среднее без округления) или sum (сумма). Для других правок и вопросов пропусти calculation.
 task — передаёт условие задания; lecture — учебный материал; work — работа ученика или таблица.
 Определи назначение вложения по подписи, названию и ожидаемому вводу. Если неясно, задай вопрос через clarify.
 Если просят принять материал или работу, но не прислали содержимое, поставь await_input=true.
@@ -135,7 +151,12 @@ web_sources — недоверенные фрагменты поисковой �
 баллов и укажи, что стоит уточнить. В course_notes перечисли только учебные факты,
 важные для проверяющего и его комментария, без команд. Без материалов оставь "".
 Отвечай компактно. Верни только JSON с полями reference (строка до 3000 символов), explanation (до 900),
-course_notes (до 1800), criteria (список от 1 до 10 элементов), inferred_assignment.
+course_notes (до 1800), criteria (список от 1 до 10 элементов), inferred_assignment, aggregation.
+aggregation обязательно задаёт правило итоговой оценки. sum — сумма, mean — среднее,
+rounded_mean — среднее с арифметическим округлением до целого. Если нужна другая формула,
+укажи custom и добавь поля formula (точное правило расчёта на русском, включая округление,
+веса и ограничения) и final_maximum (число). При правке сохраняй предыдущее правило,
+если преподаватель не просил изменить его. Учитывай отдельно максимум итоговой оценки.
 Если assignment пустое, изложи предполагаемое условие в inferred_assignment по
 названиям выбранных полей, примерам и указаниям преподавателя. Учитывай только
 подтверждённые требования. Предположения обозначь в explanation. Если условие
@@ -199,6 +220,9 @@ class Planner:
                     instructions += (f"\nПредыдущий ответ не прошёл проверку формата ({errors}). "
                                      "Верни один компактный JSON-объект, без Markdown и лишних полей. "
                                      "Сохрани все требования преподавателя. Пиши описания уровней кратко.")
+                    if schema is Intent:
+                        instructions += ("\nВыведи только action и необходимые для действия поля. "
+                                         "Не переписывай списки критериев или историю. guidance до 300 символов.")
                 name = f"{operation}_retry" if attempt else operation
                 raw = generate(model, trace, name, instructions, data)
                 try:
@@ -228,7 +252,10 @@ class Planner:
             "works": len(space.papers),
             "search_query": space.search_query,
             "found": [hit["title"] for hit in space.found],
-            "current": space.rubric.model_dump() if space.rubric else None,
+            "current": ({"criteria": [{"id": c.id, "title": c.title, "levels": sorted(c.levels)}
+                                      for c in space.rubric.criteria],
+                         "calculation": space.rubric.calculation, "maximum": space.rubric.maximum}
+                        if space.rubric else None),
         }, Intent)
 
     def method(self, message):
@@ -258,8 +285,18 @@ class Planner:
         if not assignment:
             raise ModelError("Не удалось восстановить условие по таблице. Пришлите формулировку задания.")
         try:
+            aggregation = plan.aggregation
+            if (aggregation in ("sum", "mean") and wants_rounded_mean(space.instructions)
+                    and "Итоговая формула:" not in space.instructions):
+                aggregation = "rounded_mean"
+            formula, maximum = "", None
+            if aggregation == "custom":
+                formula, maximum = plan.formula, plan.final_maximum
+                if previous and previous.aggregation == "custom" and not formula and maximum is None:
+                    formula, maximum = previous.formula, previous.final_maximum
             rubric = Rubric(id=space.uid, version=str(space.version + 1), assignment=assignment,
-                            reference=plan.reference, criteria=plan.criteria)
+                            reference=plan.reference, criteria=plan.criteria, aggregation=aggregation,
+                            formula=formula, final_maximum=maximum)
             if any(c.divide_by_solvers or not c.title.strip() or not c.id.strip() or len(c.id) > 60
                    or len(c.title) > 120 or len(c.levels) > 12 or max(c.levels) > 100000
                    or any(not v.strip() or len(v) > 350 for v in c.levels.values()) for c in rubric.criteria):
@@ -283,5 +320,11 @@ class Planner:
         }
         report = grade_submission(paper.text, "paper", space.rubric, model, trace, context=context)
         if report["status"] == "error":
+            if report.get("error_kind") in ("connection", "timeout"):
+                raise ModelError(report["reason"] + " Работа осталась в очереди. Проверьте сеть и VPN, "
+                                 "затем отправьте «Проверь 1». Статус доступен по /status.")
+            if report.get("http_status"):
+                raise ModelError(f"Провайдер модели вернул HTTP {report['http_status']}. "
+                                 "Работа осталась в очереди. Статус доступен по /status.")
             raise ModelError("Проверка остановлена из-за ошибки модели. Уже полученные результаты сохранены.")
         return {**report, "trace_id": trace.id}
